@@ -236,6 +236,9 @@ Invariants:
   keys, in any schema, and sets Column.Ref. Column.SchemaName is
   `schema.table.column`, Position the 1-based ordinal. Table.Indexes are
   sorted by index name and Index.ColumnNames follow the index key order.
+- ListForeignKeys returns one ForeignKey per column of a key, paired with the
+  referenced column at the same position. A column in several keys has the
+  last one returned as Column.Ref; PostgreSQL returns them in creation order.
 
 Tests need PostgreSQL and SQL Server.
 

@@ -235,6 +235,144 @@ func TestListPostgres(t *testing.T) {
 	assert.Equal(t, 1, len(tt))
 }
 
+// execAll runs the statements one by one: SQL Server takes CREATE SCHEMA only
+// as the single statement of a batch.
+func execAll(t *testing.T, db xdb.DB, stmts []string) {
+	t.Helper()
+	for _, stmt := range stmts {
+		_, err := db.ExecContext(context.Background(), stmt)
+		require.NoError(t, err, stmt)
+	}
+}
+
+// fkRefs renders the keys as "name: column -> referenced column", so a test
+// compares the pairs and their count, not the order of the rows.
+func fkRefs(keys ForeignKeys) []string {
+	var list []string
+	for _, k := range keys {
+		list = append(list, k.Name+": "+k.ColumnSchemaName()+" -> "+k.RefColumnSchemaName())
+	}
+	return list
+}
+
+// columnTags returns the generated struct tag of each column by its FQN.
+func columnTags(tables Tables) map[string]string {
+	tags := map[string]string{}
+	for _, t := range tables {
+		for _, c := range t.Columns {
+			tags[c.SchemaName] = c.Tag()
+		}
+	}
+	return tags
+}
+
+func TestCompositeForeignKeysPostgres(t *testing.T) {
+	provider, err := xdb.NewProvider(XDB_PG_DATASOURCE, "testdb", flake.DefaultIDGenerator, nil)
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, provider.Close())
+	}()
+
+	ctx := context.Background()
+	drop := []string{`DROP SCHEMA IF EXISTS fktest CASCADE`}
+	execAll(t, provider, drop)
+	defer execAll(t, provider, drop)
+	execAll(t, provider, []string{
+		`CREATE SCHEMA fktest`,
+		`CREATE TABLE fktest.org (id bigint PRIMARY KEY)`,
+		`CREATE TABLE fktest.project (
+			id bigint PRIMARY KEY,
+			org_id bigint NOT NULL REFERENCES fktest.org,
+			CONSTRAINT unique_project_org UNIQUE (org_id, id)
+		)`,
+		`CREATE TABLE fktest.apikey (
+			id bigint PRIMARY KEY,
+			org_id bigint NOT NULL REFERENCES fktest.org,
+			project_id bigint,
+			CONSTRAINT fk_project FOREIGN KEY (org_id, project_id)
+				REFERENCES fktest.project (org_id, id)
+		)`,
+		// the constraint name of apikey on another table, and the columns in
+		// another order than in the table and in the unique constraint
+		`CREATE TABLE fktest.invite (
+			id bigint PRIMARY KEY,
+			owner_id bigint,
+			target_id bigint,
+			CONSTRAINT fk_project FOREIGN KEY (target_id, owner_id)
+				REFERENCES fktest.project (id, org_id)
+		)`,
+		// a key to a unique index, which is not a constraint
+		`CREATE TABLE fktest.region (country text, code text)`,
+		`CREATE UNIQUE INDEX idx_region ON fktest.region (country, code)`,
+		`CREATE TABLE fktest.site (
+			region_code text,
+			region_country text,
+			CONSTRAINT fk_region FOREIGN KEY (region_country, region_code)
+				REFERENCES fktest.region (country, code)
+		)`,
+	})
+
+	schemas := []string{"fktest"}
+	keys, err := NewProvider(provider.DB(), provider.Name()).ListForeignKeys(ctx, schemas, nil)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		"project_org_id_fkey: fktest.project.org_id -> fktest.org.id",
+		"apikey_org_id_fkey: fktest.apikey.org_id -> fktest.org.id",
+		"fk_project: fktest.apikey.org_id -> fktest.project.org_id",
+		"fk_project: fktest.apikey.project_id -> fktest.project.id",
+		"fk_project: fktest.invite.target_id -> fktest.project.id",
+		"fk_project: fktest.invite.owner_id -> fktest.project.org_id",
+		"fk_region: fktest.site.region_country -> fktest.region.country",
+		"fk_region: fktest.site.region_code -> fktest.region.code",
+	}, fkRefs(keys))
+
+	tables, err := NewProvider(provider.DB(), provider.Name()).ListTables(ctx, schemas, []string{"apikey"}, true)
+	require.NoError(t, err)
+	assert.Len(t, tables, 3)
+	tags := columnTags(tables)
+	assert.Equal(t, `db:"project_id,int8,null,fk:fktest.project.id" json:",omitempty"`, tags["fktest.apikey.project_id"])
+	// org_id is in two keys: the one declared last is the reference
+	assert.Equal(t, `db:"org_id,int8,fk:fktest.project.org_id" json:",omitempty"`, tags["fktest.apikey.org_id"])
+}
+
+func TestCompositeForeignKeysSQLServer(t *testing.T) {
+	provider, err := xdb.NewProvider(XDB_SQL_DATASOURCE, "testdb", flake.DefaultIDGenerator, nil)
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, provider.Close())
+	}()
+
+	drop := []string{
+		`DROP TABLE IF EXISTS fktest.apikey`,
+		`DROP TABLE IF EXISTS fktest.project`,
+		`DROP SCHEMA IF EXISTS fktest`,
+	}
+	execAll(t, provider, drop)
+	defer execAll(t, provider, drop)
+	execAll(t, provider, []string{
+		`CREATE SCHEMA fktest`,
+		`CREATE TABLE fktest.project (
+			id bigint NOT NULL PRIMARY KEY,
+			org_id bigint NOT NULL,
+			CONSTRAINT unique_project_org UNIQUE (org_id, id)
+		)`,
+		`CREATE TABLE fktest.apikey (
+			id bigint NOT NULL PRIMARY KEY,
+			org_id bigint NOT NULL,
+			project_id bigint NULL,
+			CONSTRAINT fk_project FOREIGN KEY (org_id, project_id)
+				REFERENCES fktest.project (org_id, id)
+		)`,
+	})
+
+	keys, err := NewProvider(provider.DB(), provider.Name()).ListForeignKeys(context.Background(), []string{"fktest"}, nil)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		"fk_project: fktest.apikey.org_id -> fktest.project.org_id",
+		"fk_project: fktest.apikey.project_id -> fktest.project.id",
+	}, fkRefs(keys))
+}
+
 func TestTableInfo(t *testing.T) {
 	nulls := map[string]bool{
 		"meta": true,

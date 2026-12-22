@@ -98,22 +98,41 @@ func (p postgres) QueryIndexes(ctx context.Context, schema, table string) (*sql.
 	return p.db.QueryContext(ctx, postgresQueryIndexes, schema, table)
 }
 
+// postgresQueryForeignKeys reads pg_constraint, where the column at each
+// position of conkey references the column at the same position of confkey.
+// The information_schema views do not fit: constraint_column_usage has no
+// position, constraint names are unique per table only, and
+// referential_constraints does not name the target of a key that references a
+// unique index. The keys are in the order they were created: when a column is
+// in several keys, the last one becomes Column.Ref.
 const postgresQueryForeignKeys = `
 SELECT
-    tc.constraint_name, 
-	tc.table_schema,
-    tc.table_name, 
-    kcu.column_name, 
-    ccu.table_schema AS foreign_table_schema,
-    ccu.table_name AS foreign_table_name,
-    ccu.column_name AS foreign_column_name 
-FROM information_schema.table_constraints AS tc 
-JOIN information_schema.key_column_usage AS kcu
-    ON tc.constraint_name = kcu.constraint_name
-    AND tc.table_schema = kcu.table_schema
-JOIN information_schema.constraint_column_usage AS ccu
-    ON ccu.constraint_name = tc.constraint_name
-WHERE tc.constraint_type = 'FOREIGN KEY';
+	c.conname AS constraint_name,
+	n.nspname AS table_schema,
+	t.relname AS table_name,
+	a.attname AS column_name,
+	fn.nspname AS foreign_table_schema,
+	ft.relname AS foreign_table_name,
+	fa.attname AS foreign_column_name
+FROM pg_catalog.pg_constraint c
+JOIN pg_catalog.pg_class t
+	ON t.oid = c.conrelid
+JOIN pg_catalog.pg_namespace n
+	ON n.oid = t.relnamespace
+JOIN pg_catalog.pg_class ft
+	ON ft.oid = c.confrelid
+JOIN pg_catalog.pg_namespace fn
+	ON fn.oid = ft.relnamespace
+CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
+	WITH ORDINALITY AS k(attnum, fattnum, position)
+JOIN pg_catalog.pg_attribute a
+	ON a.attrelid = c.conrelid
+	AND a.attnum = k.attnum
+JOIN pg_catalog.pg_attribute fa
+	ON fa.attrelid = c.confrelid
+	AND fa.attnum = k.fattnum
+WHERE c.contype = 'f'
+ORDER BY c.oid, k.position;
 `
 
 func (p postgres) QueryForeignKeys(ctx context.Context) (*sql.Rows, error) {

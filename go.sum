@@ -68,8 +68,8 @@ github.com/docker/go-connections v0.7.0 h1:6SsRfJddP22WMrCkj19x9WKjEDTB+ahsdiGYf
 github.com/docker/go-connections v0.7.0/go.mod h1:no1qkHdjq7kLMGUXYAduOhYPSJxxvgWBh7ogVvptn3Q=
 github.com/docker/go-units v0.5.0 h1:69rxXcBk27SvSaaxTtLh/8llcHD8vYHT7WSdRZ/jvr4=
 github.com/docker/go-units v0.5.0/go.mod h1:fgPhTUdO+D/Jk86RDLlptpiXQzgHJF7gydDDbaIK4Dk=
-github.com/effective-security/x v1.1.117 h1:EjYz0Fbm3RRjkJ9oa67+0BEvPr6RANfqlfC0cXEQ0IQ=
-github.com/effective-security/x v1.1.117/go.mod h1:VEQUj/BVbNPlErZMbdv+9SXXKxiWb8NGQpYgX5vuf+o=
+github.com/effective-security/x v1.1.118 h1:rSuN4y4f1JY2NM1QNCMbsMgV+Gi+drbDdgvT/zEOiYU=
+github.com/effective-security/x v1.1.118/go.mod h1:IknMSclmKXSm6akrkK8hJWReCQkRwma/aOQD9D3n3F4=
 github.com/effective-security/xlog v1.0.72 h1:z3d9euldG1mL9cYnU8fFoL46O5xry0OmBP/xgtKttzI=
 github.com/effective-security/xlog v1.0.72/go.mod h1:ANLmgBmPefY3ZZArl6Gt/rz+U+2ZSBfMXC0nv+jG9zA=
 github.com/ettle/strcase v0.2.0 h1:fGNiVF21fHXpX1niBgk0aROov1LagYsOwV/xqKDKR/Q=

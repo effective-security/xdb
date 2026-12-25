@@ -7,7 +7,7 @@ require (
 	github.com/alecthomas/kong v1.17.0
 	github.com/cockroachdb/errors v1.14.0
 	github.com/deckarep/golang-set v1.8.0
-	github.com/effective-security/x v1.1.117
+	github.com/effective-security/x v1.1.118
 	github.com/effective-security/xlog v1.0.72
 	github.com/ettle/strcase v0.2.0
 	github.com/gertd/go-pluralize v0.2.1

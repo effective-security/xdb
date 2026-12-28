@@ -3,7 +3,7 @@ module github.com/effective-security/xdb
 go 1.27.5
 
 require (
-	dario.cat/mergo v1.0.2
+	dario.cat/mergo v1.1.0
 	github.com/alecthomas/kong v1.17.0
 	github.com/cockroachdb/errors v1.14.0
 	github.com/deckarep/golang-set v1.8.0

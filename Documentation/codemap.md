@@ -116,7 +116,8 @@ Invariants:
 - NewProvider runs migrations only when `MigrationConfig.Source` is set,
   then wraps the `*sql.DB` with New; on an error it closes the DB. New
   starts a 60-second keep-alive ping goroutine; Close stops it and closes
-  the DB, and is idempotent.
+  the DB, and is idempotent. BeginTx and the statements of a closed provider
+  return the `sql: database is closed` error of `database/sql`.
 - BeginTx returns a Provider bound to the transaction and passes its
   `TxOptions` to the driver; it does not nest ("transaction already
   started"). Close on a transaction provider rolls back, which is a no-op
@@ -244,12 +245,29 @@ Tests need PostgreSQL and SQL Server.
 
 ### migrate
 
-golang-migrate wrapper. migrate.go: Migrate.
+golang-migrate wrapper. migrate.go: Migrate; conn.go: the connection of the
+migrations.
 
 Invariant: an empty directory is a no-op; migrations are read from disk
 (`file://<dir>`); providers `postgres`, `pgsql` and `sqlserver`. A positive
 forceVersion forces that version first; a positive migrateVersion migrates
-to it, otherwise Up; "no change" is success.
+to it, otherwise Up; `migrate.ErrNoChange`, compared by identity and not by
+text, is success.
+
+Invariant: the migrations run over one connection of the caller's DB, closed
+exactly once before Migrate returns and never given back to the pool, since a
+migration can change its session (`search_path`). The caller's DB stays open.
+The SQL Server driver of golang-migrate takes only a `*sql.DB`, so it gets one
+of its own over that connection. Migrate takes the lock of golang-migrate
+itself, with `DefaultLockTimeout`, and gives golang-migrate a driver that does
+not lock (`lockedDriver`): its own attempt is a goroutine that stays on the
+connection after the timeout. Migrate rolls back an open transaction and
+releases the lock before the close, since the session can outlive it in a pool
+behind the caller's DB; resetting the rest of the session is up to that pool.
+Creating the version table, before that, waits for the
+lock without a timeout.
+
+Tests need PostgreSQL and SQL Server, and create a database each.
 
 ### pkg/flake
 

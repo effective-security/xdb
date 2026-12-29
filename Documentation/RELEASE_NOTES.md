@@ -71,6 +71,9 @@ milliseconds only and skips rows.
 | `QueryParamsBuilder.Reset` also clears the null columns | none |
 | `TableInfo.AllColumns` no longer caches its result in the shared table; it was a data race | optional: remove the `init` loops that warm `AllColumns` |
 | `Provider.Close` stops the keep-alive goroutine; `Open` and `NewProvider` close the DB when the ping or the migrations fail | none |
+| `migrate.Migrate`, and `NewProvider` with migrations, close the connection that ran the migrations (PostgreSQL and SQL Server); it stayed open after `Provider.Close`, one for each call | none; remove workarounds for the extra connection, such as a higher `max_connections` in tests |
+| `migrate.Migrate` returns the error of a failed migration that has the words "no change" in its text or message; it reported success and left the schema dirty | none; a start that used to pass over such a failure now fails: fix the migration, then force the version |
+| `SQLProvider.BeginTx` returns an error after `Close`; it panicked | none |
 | `Open` adds the database name with `?` when the URL has no query string | none |
 | `NewProvider` takes `pkg/flake.IDGenerator`; it took `x/flake.IDGenerator`, the same method set | none |
 | `flake.IsTestRun` is `testing.Testing()`; it matched "test" or "debug" in the program name | none; a production binary with such a name used a machine ID derived from the program name, the same on every host, and now uses the host address |

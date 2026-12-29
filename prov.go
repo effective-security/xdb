@@ -124,10 +124,10 @@ func (p *SQLProvider) Close() (err error) {
 		return p.Rollback()
 	}
 
+	// conn is kept: a closed sql.DB returns an error from BeginTx, as it does
+	// from a statement, and its Close is idempotent.
 	if err = p.conn.Close(); err != nil {
 		logger.KV(xlog.ERROR, "err", err)
-	} else {
-		p.conn = nil
 	}
 	logger.KV(xlog.TRACE, "status", "closed")
 	return

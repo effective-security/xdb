@@ -30,3 +30,20 @@ func TestProviderCloseStopsKeepAlive(t *testing.T) {
 		require.NoError(t, p.Close(), "Close is idempotent")
 	})
 }
+
+// TestProviderBeginTxAfterClose checks that a closed provider refuses a
+// transaction with the error that a statement returns.
+func TestProviderBeginTxAfterClose(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	p, err := xdb.New("sqlite3", db, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Close())
+
+	_, execErr := p.ExecContext(t.Context(), "SELECT 1")
+	require.Error(t, execErr)
+
+	tx, err := p.BeginTx(t.Context(), nil)
+	require.EqualError(t, err, execErr.Error())
+	require.Nil(t, tx)
+}

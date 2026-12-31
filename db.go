@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"strings"
@@ -175,31 +176,51 @@ func withDatabase(driver, ds, database string) (string, error) {
 	return ds + sep + param + "=" + url.QueryEscape(database), nil
 }
 
-// MigrationConfig defines migration configuration
+// MigrationConfig defines the migrations that NewProvider runs: those of
+// Source or of FS. To set both is an error, and to set none runs no migration.
 type MigrationConfig struct {
-	Source         string
-	ForceVersion   int
+	// Source is the folder of the migrations.
+	Source string
+	// ForceVersion, when positive, forces this version first.
+	ForceVersion int
+	// MigrateVersion, when positive, is the version to migrate to; otherwise
+	// all migrations are applied.
 	MigrateVersion int
+	// FS has the migrations in its root, see migrate.MigrateFS.
+	FS fs.FS
+}
+
+// run runs the migrations of c on db, none without a Source and FS.
+func (c *MigrationConfig) run(provider, dbName string, db *sql.DB) error {
+	if c.FS != nil {
+		return migrate.MigrateFS(provider, dbName, c.FS, c.ForceVersion, c.MigrateVersion, db)
+	}
+	if c.Source == "" {
+		return nil
+	}
+	migrationsDir := c.Source
+	if isWindows() {
+		migrationsDir = strings.ReplaceAll(migrationsDir, "\\", "/")
+	}
+	return migrate.Migrate(provider, dbName, migrationsDir, c.ForceVersion, c.MigrateVersion, db)
 }
 
 // NewProvider creates a Provider instance.
-// It runs the migrations of migrateCfg first, when migrateCfg.Source is set.
+// It runs the migrations of migrateCfg first, when its Source or FS is set.
 // A nil idGen uses flake.DefaultIDGenerator; any type with NextID() uint64,
 // such as a github.com/effective-security/x/flake generator, also works.
 func NewProvider(dataSource, dbName string, idGen flake.IDGenerator, migrateCfg *MigrationConfig) (Provider, error) {
+	if migrateCfg != nil && migrateCfg.Source != "" && migrateCfg.FS != nil {
+		return nil, errors.New("invalid migration config: both Source and FS are set")
+	}
+
 	d, provider, connstr, err := Open(dataSource, dbName)
 	if err != nil {
 		return nil, errors.WithMessagef(err, "failed to open DB")
 	}
 
-	if migrateCfg != nil && migrateCfg.Source != "" {
-		migrationsDir := migrateCfg.Source
-		if isWindows() {
-			migrationsDir = strings.ReplaceAll(migrationsDir, "\\", "/")
-		}
-
-		err = migrate.Migrate(provider, dbName, migrationsDir, migrateCfg.ForceVersion, migrateCfg.MigrateVersion, d)
-		if err != nil {
+	if migrateCfg != nil {
+		if err = migrateCfg.run(provider, dbName, d); err != nil {
 			_ = d.Close()
 			return nil, errors.WithMessagef(err, "unable to migrate DB")
 		}

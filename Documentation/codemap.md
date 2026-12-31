@@ -41,7 +41,7 @@ testdata/e2e/   generated sample models (make gen-sql-schema, gitignored)
 | --- | --- | --- |
 | Open a DB, provider, transactions | `db.go`, `prov.go` | Open, NewProvider, New, Provider, DB, Tx, SQLProvider.BeginTx, Commit, Rollback, Close |
 | Connection strings | `db.go` | ParseConnectionString, Source; values resolve through configloader (`file://`, `env://`) |
-| Migrations at startup | `migrate/migrate.go`, `db.go` | Migrate, MigrationConfig (NewProvider runs them when Source is set) |
+| Migrations at startup | `migrate/migrate.go`, `migrate/fs.go`, `db.go` | Migrate (a folder), MigrateFS (an fs.FS), MigrationConfig (NewProvider runs them when Source or FS is set) |
 | ID value type and ID lists | `id.go` | ID, NewID, ParseID, MustID, TryParseID, IDArray, ID32, Int64Array, Int32Array |
 | ID generation | `pkg/flake/flake.go`, `prov.go` | flake.NewIDGenerator, DefaultIDGenerator, Decompose, IDTime; SQLProvider.NextID |
 | NULL-aware column types | `types.go`, `time.go` | NULLString, UUID, Int64, Int32, Float, Bool, Metadata, KVSet, Strings, Time, Now, ParseTime |
@@ -113,8 +113,8 @@ Invariants:
   (`&dbname=` for postgres, `&database=` for sqlserver), so the URL must
   already have a query string (`?sslmode=disable`). Drivers: `postgres`,
   `sqlserver`. Connection idle time and lifetime are unlimited.
-- NewProvider runs migrations only when `MigrationConfig.Source` is set,
-  then wraps the `*sql.DB` with New; on an error it closes the DB. New
+- NewProvider runs migrations only when `MigrationConfig.Source` or `FS` is
+  set (both is an error, before the DB is opened), then wraps the `*sql.DB` with New; on an error it closes the DB. New
   starts a 60-second keep-alive ping goroutine; Close stops it and closes
   the DB, and is idempotent. BeginTx and the statements of a closed provider
   return the `sql: database is closed` error of `database/sql`.
@@ -245,14 +245,25 @@ Tests need PostgreSQL and SQL Server.
 
 ### migrate
 
-golang-migrate wrapper. migrate.go: Migrate; conn.go: the connection of the
-migrations.
+golang-migrate wrapper. migrate.go: Migrate, MigrateFS; fs.go: wholeFS and
+fsDriver, between golang-migrate and the files and the database of MigrateFS;
+conn.go: the connection of the migrations.
 
-Invariant: an empty directory is a no-op; migrations are read from disk
-(`file://<dir>`); providers `postgres`, `pgsql` and `sqlserver`. A positive
-forceVersion forces that version first; a positive migrateVersion migrates
-to it, otherwise Up; `migrate.ErrNoChange`, compared by identity and not by
-text, is success.
+Invariant: an empty directory name and a nil `fs.FS` are a no-op; Migrate reads
+from disk (`file://<dir>`), MigrateFS from the root of an `fs.FS`; providers
+`postgres`, `pgsql` and `sqlserver`. A positive forceVersion forces that
+version first; a positive migrateVersion migrates to it, otherwise Up;
+`migrate.ErrNoChange`, compared by identity and not by text, is success.
+
+Invariant: a file of MigrateFS that does not open or read stops the migrations
+before its version, with the cause in the chain. golang-migrate alone records
+the version as applied: it takes `fs.ErrNotExist` for a version without the
+file, and only logs an error of Read. So wholeFS reads the file in Open, and its
+error hides the cause until runMigrations returns it (`fsDriver.result`).
+golang-migrate also never ends the goroutines that read the next files when a
+migration fails. So fsDriver keeps the error of the database, changes nothing
+after it, and lets golang-migrate come to its end. A folder still has these
+three defects of golang-migrate.
 
 Invariant: the migrations run over one connection of the caller's DB, closed
 exactly once before Migrate returns and never given back to the pool, since a

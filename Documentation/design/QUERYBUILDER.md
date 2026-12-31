@@ -39,6 +39,22 @@ safe to share between goroutines; they need no `init` warm-up.
 p, err := xdb.NewProvider(dsn, "testdb", nil, &xdb.MigrationConfig{Source: "sql/migrations"})
 ```
 
+`Source` is a folder. To embed the migrations in the service, or to check the
+files that are opened, set `FS` instead, with the migrations in its root:
+
+```go
+//go:embed migrations/*.sql
+var files embed.FS
+
+func open(dsn string) (xdb.Provider, error) {
+	migrations, err := fs.Sub(files, "migrations")
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return xdb.NewProvider(dsn, "testdb", nil, &xdb.MigrationConfig{FS: migrations})
+}
+```
+
 `dsn` is a URL with a query string (`postgres://u:p@host:5432?sslmode=disable`)
 or a `file://` / `env://` reference to one. A nil ID generator uses
 `flake.DefaultIDGenerator`; `p.NextID()` returns a new `xdb.ID`.

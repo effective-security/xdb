@@ -6,16 +6,24 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/effective-security/xdb"
 	"github.com/effective-security/xdb/migrate"
 	"github.com/effective-security/xdb/pkg/flake"
+	"github.com/effective-security/xlog"
 	gomigrate "github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/stretchr/testify/assert"
@@ -590,4 +598,592 @@ func TestMigrateUnlockError(t *testing.T) {
 			})
 		}
 	}
+}
+
+// schemaOf returns the columns of the tables in db, and the version of its
+// migrations.
+func schemaOf(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE
+		FROM INFORMATION_SCHEMA.COLUMNS
+		WHERE TABLE_SCHEMA IN ('public', 'dbo')
+		ORDER BY TABLE_NAME, ORDINAL_POSITION`)
+	require.NoError(t, err)
+	defer rows.Close()
+
+	var res []string
+	for rows.Next() {
+		var table, column, dataType, nullable string
+		require.NoError(t, rows.Scan(&table, &column, &dataType, &nullable))
+		res = append(res, strings.Join([]string{table, column, dataType, nullable}, " "))
+	}
+	require.NoError(t, rows.Err())
+	version, dirty := versionOf(t, db)
+	return append(res, fmt.Sprintf("version %d dirty %t", version, dirty))
+}
+
+// versionOf returns the version of the migrations of db, 0 without one.
+func versionOf(t *testing.T, db *sql.DB) (version int, dirty bool) {
+	t.Helper()
+	err := db.QueryRow("SELECT version, dirty FROM schema_migrations").Scan(&version, &dirty)
+	if !errors.Is(err, sql.ErrNoRows) {
+		require.NoError(t, err)
+	}
+	return version, dirty
+}
+
+// TestMigrateFS checks that an fs.FS gives the result of the folder with the
+// same files.
+func TestMigrateFS(t *testing.T) {
+	type run struct {
+		forceVersion   int
+		migrateVersion int
+	}
+	tests := []struct {
+		name        string
+		runs        []run
+		wantVersion int
+	}{
+		{
+			name:        "all",
+			runs:        []run{{}},
+			wantVersion: 2,
+		},
+		{
+			name:        "up to date",
+			runs:        []run{{}, {}},
+			wantVersion: 2,
+		},
+		{
+			name:        "to a version",
+			runs:        []run{{migrateVersion: 1}},
+			wantVersion: 1,
+		},
+		{
+			name:        "down to a version",
+			runs:        []run{{}, {migrateVersion: 1}},
+			wantVersion: 1,
+		},
+		{
+			name:        "forced",
+			runs:        []run{{forceVersion: 2}},
+			wantVersion: 2,
+		},
+	}
+	for _, srv := range servers {
+		dir := "../testdata/sql/" + srv.provider + "/migrations"
+		for _, tc := range tests {
+			t.Run(srv.provider+"/"+tc.name, func(t *testing.T) {
+				fromDir := openDB(t, srv.dataSource, srv.drop)
+				fromFS := openDB(t, srv.dataSource, srv.drop)
+
+				for _, r := range tc.runs {
+					dirErr := migrate.Migrate(srv.provider, "test", dir, r.forceVersion, r.migrateVersion, fromDir)
+					fsErr := migrate.MigrateFS(srv.provider, "test", os.DirFS(dir), r.forceVersion, r.migrateVersion, fromFS)
+					require.NoError(t, dirErr)
+					require.NoError(t, fsErr)
+					require.Zero(t, fromFS.Stats().InUse, "MigrateFS holds a connection")
+				}
+
+				version, _ := versionOf(t, fromFS)
+				assert.Equal(t, tc.wantVersion, version)
+				assert.Equal(t, schemaOf(t, fromDir), schemaOf(t, fromFS))
+			})
+		}
+	}
+}
+
+// failingFS fails to list its files, or to open, to read or to close one of
+// them.
+type failingFS struct {
+	fs.FS
+	file     string
+	listErr  error
+	openErr  error
+	statErr  error
+	readErr  error
+	closeErr error
+}
+
+func (f failingFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return fs.ReadDir(f.FS, name)
+}
+
+func (f failingFS) Open(name string) (fs.File, error) {
+	if name != f.file {
+		return f.FS.Open(name)
+	}
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return failingFile{
+		File:  file,
+		fails: f,
+	}, nil
+}
+
+// failingFile is a file with the errors of a failingFS. It gives its content,
+// and the error of Read in place of its end.
+type failingFile struct {
+	fs.File
+	fails failingFS
+}
+
+func (f failingFile) Stat() (fs.FileInfo, error) {
+	if f.fails.statErr != nil {
+		return nil, f.fails.statErr
+	}
+	return f.File.Stat()
+}
+
+func (f failingFile) Close() error {
+	return errors.Join(f.File.Close(), f.fails.closeErr)
+}
+
+func (f failingFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	if err == io.EOF && f.fails.readErr != nil {
+		err = f.fails.readErr
+	}
+	return n, err
+}
+
+// TestMigrateFSError fails when a migration that cannot be read is recorded as
+// applied. golang-migrate takes fs.ErrNotExist for a version without the file,
+// and runs what it has read before an error.
+func TestMigrateFSError(t *testing.T) {
+	refused, unverified := errors.New("refused"), errors.New("unverified")
+	files := fstest.MapFS{
+		"1_test.up.sql": {Data: []byte("CREATE TABLE t1 (id INT)")},
+		"2_test.up.sql": {Data: []byte("CREATE TABLE t2 (id INT)")},
+	}
+	tests := []struct {
+		name    string
+		fsys    failingFS
+		wantErr error
+		// wantVersion is the last version before the file
+		wantVersion int
+	}{
+		{
+			name:        "open",
+			fsys:        failingFS{file: "2_test.up.sql", openErr: refused},
+			wantErr:     refused,
+			wantVersion: 1,
+		},
+		{
+			name:        "open a removed file",
+			fsys:        failingFS{file: "2_test.up.sql", openErr: fs.ErrNotExist},
+			wantErr:     fs.ErrNotExist,
+			wantVersion: 1,
+		},
+		{
+			name:        "stat",
+			fsys:        failingFS{file: "2_test.up.sql", statErr: refused},
+			wantErr:     refused,
+			wantVersion: 1,
+		},
+		{
+			name:        "read",
+			fsys:        failingFS{file: "2_test.up.sql", readErr: refused},
+			wantErr:     refused,
+			wantVersion: 1,
+		},
+		{
+			name:        "close",
+			fsys:        failingFS{file: "2_test.up.sql", closeErr: refused},
+			wantErr:     refused,
+			wantVersion: 1,
+		},
+		{
+			name:        "close after a failed read",
+			fsys:        failingFS{file: "2_test.up.sql", readErr: refused, closeErr: unverified},
+			wantErr:     unverified,
+			wantVersion: 1,
+		},
+		{
+			name:        "open with the error of an up-to-date database",
+			fsys:        failingFS{file: "2_test.up.sql", openErr: gomigrate.ErrNoChange},
+			wantErr:     gomigrate.ErrNoChange,
+			wantVersion: 1,
+		},
+	}
+	for _, srv := range servers {
+		for _, tc := range tests {
+			t.Run(srv.provider+"/"+tc.name, func(t *testing.T) {
+				db := openDB(t, srv.dataSource, srv.drop)
+				tc.fsys.FS = files
+
+				err := migrate.MigrateFS(srv.provider, "test", tc.fsys, 0, 0, db)
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.ErrorContains(t, err, "2_test.up.sql")
+				assert.Zero(t, db.Stats().InUse, "MigrateFS holds a connection")
+
+				version, dirty := versionOf(t, db)
+				assert.Equal(t, tc.wantVersion, version)
+				assert.False(t, dirty)
+
+				// the next run goes on with the file
+				require.NoError(t, migrate.MigrateFS(srv.provider, "test", files, 0, 0, db))
+				_, err = db.Exec("SELECT id FROM t2")
+				require.NoError(t, err)
+			})
+		}
+	}
+
+	for _, srv := range servers {
+		t.Run(srv.provider+"/down", func(t *testing.T) {
+			db := openDB(t, srv.dataSource, srv.drop)
+			down := fstest.MapFS{
+				"2_test.down.sql": {Data: []byte("DROP TABLE t2")},
+			}
+			maps.Copy(down, files)
+			require.NoError(t, migrate.MigrateFS(srv.provider, "test", down, 0, 0, db))
+
+			// the file of the current version, without a look at its down file
+			require.ErrorIs(t, migrate.MigrateFS(srv.provider, "test", failingFS{
+				FS:      down,
+				file:    "2_test.up.sql",
+				openErr: fs.ErrNotExist,
+			}, 0, 0, db), fs.ErrNotExist)
+
+			err := migrate.MigrateFS(srv.provider, "test", failingFS{
+				FS:      down,
+				file:    "2_test.down.sql",
+				openErr: fs.ErrNotExist,
+			}, 0, 1, db)
+			require.ErrorIs(t, err, fs.ErrNotExist)
+			version, dirty := versionOf(t, db)
+			assert.Equal(t, 2, version)
+			assert.False(t, dirty)
+
+			require.NoError(t, migrate.MigrateFS(srv.provider, "test", down, 0, 1, db))
+			version, _ = versionOf(t, db)
+			assert.Equal(t, 1, version)
+		})
+		t.Run(srv.provider+"/empty", func(t *testing.T) {
+			// the error of an empty folder
+			db := openDB(t, srv.dataSource, srv.drop)
+			err := migrate.MigrateFS(srv.provider, "test", fstest.MapFS{}, 0, 0, db)
+			require.ErrorContains(t, err, "first .: file does not exist")
+		})
+	}
+
+	t.Run("list", func(t *testing.T) {
+		// without a DB: the files are listed before it is used
+		err := migrate.MigrateFS("postgres", "test", failingFS{FS: files, listErr: refused}, 0, 0, nil)
+		require.ErrorIs(t, err, refused)
+	})
+	t.Run("provider", func(t *testing.T) {
+		err := migrate.MigrateFS("mssql", "test", files, 0, 0, nil)
+		require.EqualError(t, err, "unsupported provider: mssql")
+	})
+	t.Run("nil", func(t *testing.T) {
+		require.NoError(t, migrate.MigrateFS("postgres", "test", nil, 1, 1, nil))
+	})
+}
+
+// watchedFS records the files that it opens. It has no ReadDir, so the listing
+// opens the root.
+type watchedFS struct {
+	files fs.FS
+	// delay is the time to open the file slow
+	slow   string
+	delay  time.Duration
+	active atomic.Int32
+
+	mu     sync.Mutex
+	opened []string
+}
+
+func (w *watchedFS) Open(name string) (fs.File, error) {
+	w.active.Add(1)
+	defer w.active.Add(-1)
+	w.mu.Lock()
+	w.opened = append(w.opened, name)
+	w.mu.Unlock()
+	if name == w.slow {
+		time.Sleep(w.delay)
+	}
+	return w.files.Open(name)
+}
+
+func (w *watchedFS) openedFiles() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.opened)
+}
+
+// migrateGoroutines returns the number of goroutines that golang-migrate has
+// started and that have not ended.
+func migrateGoroutines(t *testing.T) int {
+	t.Helper()
+	var stacks strings.Builder
+	require.NoError(t, pprof.Lookup("goroutine").WriteTo(&stacks, 2))
+	return strings.Count(stacks.String(), "created by github.com/golang-migrate/migrate/v4.(*Migrate)")
+}
+
+// debugLog returns the log of the package from now to the end of the test. It
+// can be read when no migration runs.
+func debugLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	const repo, pkg = "github.com/effective-security/xdb", "migrate"
+	var logs strings.Builder
+	formatter := xlog.GetFormatter()
+	xlog.SetFormatter(xlog.NewStringFormatter(&logs))
+	xlog.SetPackageLogLevel(repo, pkg, xlog.DEBUG)
+	t.Cleanup(func() {
+		xlog.SetFormatter(formatter)
+		xlog.SetPackageLogLevel(repo, pkg, xlog.INFO)
+	})
+	return &logs
+}
+
+// TestMigrateFSAfterFailure fails when MigrateFS leaves something behind after
+// a failed migration. golang-migrate reads the next files while a migration
+// runs, and does not end the goroutines for them.
+func TestMigrateFSAfterFailure(t *testing.T) {
+	// the first migration fails after 300ms, when the next file is opened
+	wait := map[string]string{
+		"postgres":  "SELECT pg_sleep(0.3);",
+		"sqlserver": "WAITFOR DELAY '00:00:00.300';",
+	}
+	tests := []struct {
+		name string
+		// delay is the time to open the next file
+		delay time.Duration
+	}{
+		{
+			name: "next file is read",
+		},
+		{
+			name:  "next file is being opened",
+			delay: 800 * time.Millisecond,
+		},
+	}
+	for _, srv := range servers {
+		for _, tc := range tests {
+			t.Run(srv.provider+"/"+tc.name, func(t *testing.T) {
+				db := openDB(t, srv.dataSource, srv.drop)
+				fsys := &watchedFS{
+					files: fstest.MapFS{
+						"1_test.up.sql": {Data: []byte(wait[srv.provider] + " INSERT INTO missing VALUES (1)")},
+						"2_test.up.sql": {Data: []byte("CREATE TABLE t2 (id INT)")},
+						"3_test.up.sql": {Data: []byte("CREATE TABLE t3 (id INT)")},
+					},
+					slow:  "2_test.up.sql",
+					delay: tc.delay,
+				}
+
+				logs := debugLog(t)
+				before := migrateGoroutines(t)
+				err := migrate.MigrateFS(srv.provider, "test", fsys, 0, 0, db)
+				assert.Zero(t, fsys.active.Load(), "a file is opened when MigrateFS returns")
+				require.ErrorContains(t, err, "missing")
+				opened := fsys.openedFiles()
+				assert.Contains(t, opened, "2_test.up.sql", "the test needs the next file")
+				assert.NotContains(t, opened, "3_test.up.sql", "a file is opened after the failure")
+
+				assert.Eventually(t, func() bool {
+					return migrateGoroutines(t) <= before
+				}, 5*time.Second, 10*time.Millisecond, "a goroutine is left behind")
+				assert.Equal(t, opened, fsys.openedFiles(), "a file is opened after MigrateFS")
+				assert.Contains(t, logs.String(), "Read and execute 1/u")
+				assert.NotContains(t, logs.String(), "Finished", "no migration is finished")
+				assert.NotContains(t, logs.String(), "Read and execute 2/u", "the next migration is not run")
+
+				// only the failed migration is recorded, and the next do not run
+				version, dirty := versionOf(t, db)
+				assert.Equal(t, 1, version)
+				assert.True(t, dirty)
+				var tables int
+				require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
+					WHERE TABLE_NAME IN ('t2', 't3')`).Scan(&tables))
+				assert.Zero(t, tables)
+
+				var dirtyErr gomigrate.ErrDirty
+				require.ErrorAs(t, migrate.MigrateFS(srv.provider, "test", fsys, 0, 0, db), &dirtyErr)
+				assert.Equal(t, 1, dirtyErr.Version)
+			})
+		}
+	}
+}
+
+// uncheckedDir is a file system without ReadDir whose folders fail to close.
+type uncheckedDir struct {
+	files fs.FS
+	err   error
+}
+
+func (u uncheckedDir) Open(name string) (fs.File, error) {
+	f, err := u.files.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if dir, ok := f.(fs.ReadDirFile); ok {
+		return failingDir{
+			ReadDirFile: dir,
+			err:         u.err,
+		}, nil
+	}
+	return f, nil
+}
+
+type failingDir struct {
+	fs.ReadDirFile
+	err error
+}
+
+func (f failingDir) Close() error {
+	return errors.Join(f.ReadDirFile.Close(), f.err)
+}
+
+// notDirFS opens a file for every name.
+type notDirFS struct {
+	fs.FS
+}
+
+func (n notDirFS) Open(string) (fs.File, error) {
+	return n.FS.Open("1_test.up.sql")
+}
+
+// TestMigrateFSListError checks that the files are not used when the root of a
+// file system without ReadDir is refused. There is no DB: it is not reached.
+func TestMigrateFSListError(t *testing.T) {
+	files := fstest.MapFS{
+		"1_test.up.sql": {Data: []byte("CREATE TABLE t1 (id INT)")},
+	}
+	refused := errors.New("refused")
+	t.Run("close", func(t *testing.T) {
+		err := migrate.MigrateFS("mssql", "test", uncheckedDir{files: files, err: refused}, 0, 0, nil)
+		require.ErrorIs(t, err, refused)
+	})
+	t.Run("not a folder", func(t *testing.T) {
+		err := migrate.MigrateFS("mssql", "test", notDirFS{FS: files}, 0, 0, nil)
+		require.ErrorContains(t, err, "failed to list migrations")
+	})
+}
+
+// TestMigrateFSVersionError checks that a version that cannot be recorded is
+// an error, whether it is forced or that of a migration.
+func TestMigrateFSVersionError(t *testing.T) {
+	files := fstest.MapFS{
+		"1_test.up.sql": {Data: []byte("CREATE TABLE t1 (id INT)")},
+		"2_test.up.sql": {Data: []byte("CREATE TABLE t2 (id INT)")},
+	}
+	tests := []struct {
+		name         string
+		forceVersion int
+		// failed is the number of the change of the version that fails
+		failed     int
+		wantTables int
+	}{
+		{
+			name:   "before the migration",
+			failed: 1,
+		},
+		{
+			name:       "after the migration",
+			failed:     2,
+			wantTables: 1,
+		},
+		{
+			name:         "forced",
+			forceVersion: 1,
+			failed:       1,
+		},
+	}
+	for _, srv := range servers {
+		for _, tc := range tests {
+			t.Run(srv.provider+"/"+tc.name, func(t *testing.T) {
+				changes := 0
+				db, observer := openSessionPool(t, srv.dataSource, srv.drop, func(query string) error {
+					if strings.Contains(query, "TRUNCATE") {
+						changes++
+						if changes == tc.failed {
+							return errors.New("no version")
+						}
+					}
+					return nil
+				})
+				err := migrate.MigrateFS(srv.provider, "test", files, tc.forceVersion, 0, db)
+				require.ErrorContains(t, err, "no version")
+
+				var tables int
+				require.NoError(t, observer.QueryRow(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
+					WHERE TABLE_NAME IN ('t1', 't2')`).Scan(&tables))
+				assert.Equal(t, tc.wantTables, tables)
+			})
+		}
+	}
+}
+
+// TestNewProviderMigrations checks which migrations NewProvider runs.
+func TestNewProviderMigrations(t *testing.T) {
+	const tables = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME IN ('t1', 'schema_migrations')"
+	refused := errors.New("refused")
+	files := fstest.MapFS{
+		"1_test.up.sql": {Data: []byte("CREATE TABLE t1 (id INT)")},
+	}
+	for _, srv := range servers {
+		t.Run(srv.provider, func(t *testing.T) {
+			name := createDB(t, srv.dataSource, srv.drop)
+			count := func(cfg *xdb.MigrationConfig) int {
+				t.Helper()
+				p, err := xdb.NewProvider(srv.dataSource, name, nil, cfg)
+				require.NoError(t, err)
+				defer p.Close()
+				var n int
+				require.NoError(t, p.QueryRowContext(t.Context(), tables).Scan(&n))
+				return n
+			}
+			assert.Zero(t, count(nil))
+			assert.Zero(t, count(&xdb.MigrationConfig{}), "a config without a source migrates")
+			assert.Equal(t, 2, count(&xdb.MigrationConfig{FS: files}))
+
+			_, err := xdb.NewProvider(srv.dataSource, name, nil, &xdb.MigrationConfig{
+				FS: failingFS{
+					FS:      files,
+					file:    "1_test.up.sql",
+					openErr: refused,
+				},
+			})
+			require.ErrorIs(t, err, refused)
+		})
+	}
+
+	for _, srv := range servers {
+		t.Run(srv.provider+"/versions", func(t *testing.T) {
+			// version 1 fails and version 3 is not reached: only 2 can run
+			p, err := xdb.NewProvider(srv.dataSource, createDB(t, srv.dataSource, srv.drop), nil, &xdb.MigrationConfig{
+				FS: fstest.MapFS{
+					"1_test.up.sql": {Data: []byte("INSERT INTO missing VALUES (1)")},
+					"2_test.up.sql": {Data: []byte("CREATE TABLE t2 (id INT)")},
+					"3_test.up.sql": {Data: []byte("INSERT INTO missing VALUES (1)")},
+				},
+				ForceVersion:   1,
+				MigrateVersion: 2,
+			})
+			require.NoError(t, err)
+			defer p.Close()
+			var version int
+			require.NoError(t, p.QueryRowContext(t.Context(), "SELECT version FROM schema_migrations").Scan(&version))
+			assert.Equal(t, 2, version)
+		})
+	}
+
+	t.Run("both", func(t *testing.T) {
+		// the address has no server: the config is checked before the DB is opened
+		_, err := xdb.NewProvider("postgres://127.0.0.1:1?sslmode=disable", "test", nil, &xdb.MigrationConfig{
+			Source: "testdata",
+			FS:     files,
+		})
+		require.EqualError(t, err, "invalid migration config: both Source and FS are set")
+	})
 }

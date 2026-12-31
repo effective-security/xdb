@@ -58,6 +58,20 @@ clients hold from before stop parsing, and those listings restart from the
 first page. Do not encode times with `Time.String()`, which keeps
 milliseconds only and skips rows.
 
+### New: migrations from an `fs.FS`
+
+- `MigrationConfig.FS` and `migrate.MigrateFS` read the migrations from the
+  root of an `fs.FS`: an `embed.FS` (`fs.Sub` gives a folder of it), or a file
+  system of the service that checks the files it opens. The locks,
+  `ForceVersion` and `MigrateVersion` are those of a folder.
+- An error of its `Open`, `Read` or `Close` is in the chain of the returned
+  error, and the version of that file is not recorded.
+- `NewProvider` returns an error when both `Source` and `FS` are set. A nil
+  `FS` with an empty `Source` runs no migration.
+
+**Action:** none; `Source` and `migrate.Migrate` work as before. A
+`MigrationConfig` literal without field names needs them.
+
 ### Behavior changes
 
 | Change | Action |

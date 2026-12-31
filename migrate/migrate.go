@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 	stderrors "errors"
-	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/cockroachdb/errors"
 	"github.com/effective-security/xlog"
@@ -16,8 +16,6 @@ import (
 
 	// register Postgres driver
 	_ "github.com/lib/pq"
-	// register file driver for migration
-	_ "github.com/golang-migrate/migrate/v4/source/file"
 )
 
 var logger = xlog.NewPackageLogger("github.com/effective-security/xdb", "migrate")
@@ -36,6 +34,9 @@ var logger = xlog.NewPackageLogger("github.com/effective-security/xdb", "migrate
 // elsewhere, to check the version table. When another migration takes the lock
 // between that check and the migrations, and holds it longer than
 // DefaultLockTimeout of golang-migrate, the error is its ErrLockTimeout.
+//
+// The files are read as those of MigrateFS: one that cannot be read is an
+// error, and its version is not recorded.
 func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersion int, db *sql.DB) error {
 	logger.KV(xlog.INFO,
 		"provider", provider,
@@ -53,17 +54,12 @@ func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersio
 		return errors.WithMessagef(err, "directory %q inaccessible", migrationsDir)
 	}
 
-	return migrateDB(provider, db, func(driver database.Driver) error {
-		m, err := migrate.NewWithDatabaseInstance(
-			fmt.Sprintf("file://%s", migrationsDir),
-			provider,
-			driver)
-		if err != nil {
-			return errors.WithStack(err)
-		}
-		m.Log = migrateLog{}
-		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, func(err error) error { return err })
-	})
+	// os.DirFS looks a relative folder up again for each file
+	dir, err := filepath.Abs(migrationsDir)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+	return migrateFiles(provider, dbName, os.DirFS(dir), forceVersion, migrateVersion, db)
 }
 
 // MigrateFS is Migrate with the files in the root of migrations: an embed.FS
@@ -90,6 +86,11 @@ func MigrateFS(provider, dbName string, migrations fs.FS, forceVersion, migrateV
 		return nil
 	}
 
+	return migrateFiles(provider, dbName, migrations, forceVersion, migrateVersion, db)
+}
+
+// migrateFiles runs the migrations in the root of migrations.
+func migrateFiles(provider, dbName string, migrations fs.FS, forceVersion, migrateVersion int, db *sql.DB) error {
 	files := &wholeFS{fsys: migrations}
 	source, err := iofs.New(files, ".")
 	if err != nil {
@@ -107,7 +108,7 @@ func MigrateFS(provider, dbName string, migrations fs.FS, forceVersion, migrateV
 		// the files are in memory: read no more than the next one ahead
 		m.PrefetchMigrations = 0
 		m.Log = fsLog{files: files}
-		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, d.result)
+		return runMigrations(m, d, provider, dbName, forceVersion, migrateVersion)
 	})
 }
 
@@ -123,13 +124,13 @@ func migrateDB(provider string, db *sql.DB, run func(database.Driver) error) err
 	}
 }
 
-// runMigrations runs the migrations of m. result returns the error for the
-// caller from what a call of m that changes the database returned.
+// runMigrations runs the migrations of m, whose driver is d. An error of a call
+// of m that changes the database goes through d.result.
 func runMigrations(
 	m *migrate.Migrate,
+	d *fsDriver,
 	provider, dbName string,
 	forceVersion, migrateVersion int,
-	result func(error) error,
 ) error {
 	version, _, err := m.Version()
 	if err != nil && err != migrate.ErrNilVersion {
@@ -143,7 +144,7 @@ func runMigrations(
 
 	if forceVersion > 0 {
 		logger.KV(xlog.NOTICE, "db", dbName, "forceVersion", forceVersion)
-		err = result(m.Force(forceVersion))
+		err = d.result(m.Force(forceVersion))
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -163,7 +164,7 @@ func runMigrations(
 		logger.KV(xlog.INFO, "db", dbName, "status", "no_change", "version", version)
 		return nil
 	}
-	if err = result(err); err != nil {
+	if err = d.result(err); err != nil {
 		return errors.WithStack(err)
 	}
 
@@ -179,11 +180,4 @@ func runMigrations(
 		"version", version)
 
 	return nil
-}
-
-type migrateLog struct{}
-
-func (migrateLog) Verbose() bool { return true }
-func (migrateLog) Printf(format string, v ...any) {
-	logger.Debugf(format, v...)
 }

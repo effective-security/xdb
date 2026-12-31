@@ -69,7 +69,7 @@ milliseconds only and skips rows.
 - `NewProvider` returns an error when both `Source` and `FS` are set. A nil
   `FS` with an empty `Source` runs no migration.
 
-**Action:** none; `Source` and `migrate.Migrate` work as before. A
+**Action:** none; `Source` and `migrate.Migrate` still take a folder. A
 `MigrationConfig` literal without field names needs them.
 
 ### Behavior changes
@@ -87,6 +87,10 @@ milliseconds only and skips rows.
 | `Provider.Close` stops the keep-alive goroutine; `Open` and `NewProvider` close the DB when the ping or the migrations fail | none |
 | `migrate.Migrate`, and `NewProvider` with migrations, close the connection that ran the migrations (PostgreSQL and SQL Server); it stayed open after `Provider.Close`, one for each call | none; remove workarounds for the extra connection, such as a higher `max_connections` in tests |
 | `migrate.Migrate` returns the error of a failed migration that has the words "no change" in its text or message; it reported success and left the schema dirty | none; a start that used to pass over such a failure now fails: fix the migration, then force the version |
+| `migrate.Migrate`, and `NewProvider` with `Source`, return an error when a migration cannot be read, such as a symbolic link to a folder or to a missing file, and do not record its version; it could be recorded as applied without having run | none; a start that used to pass over such a file now fails: fix the file. A version recorded by an earlier start is not run again: check its schema |
+| `migrate.Migrate` leaves no goroutine or open file behind after a failed migration | none |
+| `migrate.Migrate` takes the name of the folder as it is; it was parsed as a URL, so a name with `%20`, `#` or `?` failed. An error of the listing starts with "failed to list migrations", not "failed to open source" | none, unless a test has the old text |
+| `migrate` no longer registers the `file://` source of golang-migrate | a service that calls golang-migrate itself with a `file://` URL imports `github.com/golang-migrate/migrate/v4/source/file`; otherwise that import can go |
 | `SQLProvider.BeginTx` returns an error after `Close`; it panicked | none |
 | `Open` adds the database name with `?` when the URL has no query string | none |
 | `NewProvider` takes `pkg/flake.IDGenerator`; it took `x/flake.IDGenerator`, the same method set | none |
@@ -101,4 +105,5 @@ milliseconds only and skips rows.
 | One run writes one `model.gen.go` and one `schema.gen.go`, and nothing when no table matches; with several schemas it used to write per-schema files that declared `Dialect` and the tables map twice and did not compile | generate each schema into its own `--out-model`/`--out-schema` folders: names are not qualified by the schema |
 | Index columns in `schema.ListTables`, `xdbcli schema columns` and generated index comments follow the index key order in the database instead of an unordered `array_agg` (PostgreSQL) or table column ordinal (SQL Server); SQL Server indexes are sorted by index name | none; regenerating may reorder multi-column index comments to match their index definition |
 | PostgreSQL foreign keys pair each column with the referenced column at the same position. A key of several columns used to give every combination, and the last one became the `fk:` tag and the `Ref` column of `xdbcli schema columns`; `ListForeignKeys` and `xdbcli schema foreign-keys` now return one row per column. Tables that share a constraint name no longer mix their keys, and keys to tables that the connected role does not own are now returned | regenerate: `fk:` tags of columns in composite keys may change, such as `project.org_id` to `project.id`; with `--dependencies`, a run by a role that does not own the tables may add tables it used to miss |
+| A PostgreSQL foreign key to a partitioned table refers to the table only; the constraints that PostgreSQL adds for each partition were returned too, and the last partition became the `fk:` tag. The query needs PostgreSQL 11 or later | regenerate when a table refers to a partitioned table: its `fk:` tags change from a partition to the table, and `--dependencies` no longer adds the partitions |
 | `xdbcli --version` reports the build version (`make build`) or the module version (`go install ...@version`) | none |

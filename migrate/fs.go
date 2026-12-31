@@ -156,13 +156,15 @@ func (d *fsDriver) result(err error) error {
 // error of the driver: golang-migrate then takes the migrations that do not run
 // for finished.
 type fsLog struct {
-	migrateLog
 	files *wholeFS
 }
+
+// Verbose implements migrate.Logger.
+func (fsLog) Verbose() bool { return true }
 
 // Printf implements migrate.Logger.
 func (l fsLog) Printf(format string, v ...any) {
 	if !l.files.closed.Load() {
-		l.migrateLog.Printf(format, v...)
+		logger.Debugf(format, v...)
 	}
 }

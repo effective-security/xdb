@@ -21,7 +21,23 @@ type wholeFS struct {
 
 // ReadDir implements fs.ReadDirFS: only the migrations go through Open.
 func (w *wholeFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	return fs.ReadDir(w.fsys, name)
+	if dir, ok := w.fsys.(fs.ReadDirFS); ok {
+		return dir.ReadDir(name)
+	}
+	// fs.ReadDir ignores the error of Close
+	f, err := w.fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	dir, ok := f.(fs.ReadDirFile)
+	if !ok {
+		return nil, stderrors.Join(errors.Errorf("%q is not a folder", name), f.Close())
+	}
+	entries, err := dir.ReadDir(-1)
+	if err = stderrors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // Open implements fs.FS. Its error is a *fileError.
@@ -134,4 +150,19 @@ func (d *fsDriver) result(err error) error {
 		return f.cause
 	}
 	return err
+}
+
+// fsLog is the log of golang-migrate for a wholeFS. It ends with the first
+// error of the driver: golang-migrate then takes the migrations that do not run
+// for finished.
+type fsLog struct {
+	migrateLog
+	files *wholeFS
+}
+
+// Printf implements migrate.Logger.
+func (l fsLog) Printf(format string, v ...any) {
+	if !l.files.closed.Load() {
+		l.migrateLog.Printf(format, v...)
+	}
 }

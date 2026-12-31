@@ -46,11 +46,13 @@ files that are opened, set `FS` instead, with the migrations in its root:
 //go:embed migrations/*.sql
 var files embed.FS
 
-migrations, err := fs.Sub(files, "migrations")
-if err != nil {
-	return errors.WithStack(err)
+func open(dsn string) (xdb.Provider, error) {
+	migrations, err := fs.Sub(files, "migrations")
+	if err != nil {
+		return nil, errors.WithStack(err)
+	}
+	return xdb.NewProvider(dsn, "testdb", nil, &xdb.MigrationConfig{FS: migrations})
 }
-p, err := xdb.NewProvider(dsn, "testdb", nil, &xdb.MigrationConfig{FS: migrations})
 ```
 
 `dsn` is a URL with a query string (`postgres://u:p@host:5432?sslmode=disable`)

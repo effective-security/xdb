@@ -23,6 +23,7 @@ import (
 	"github.com/effective-security/xdb"
 	"github.com/effective-security/xdb/migrate"
 	"github.com/effective-security/xdb/pkg/flake"
+	"github.com/effective-security/xlog"
 	gomigrate "github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
 	"github.com/stretchr/testify/assert"
@@ -928,6 +929,22 @@ func migrateGoroutines(t *testing.T) int {
 	return strings.Count(stacks.String(), "created by github.com/golang-migrate/migrate/v4.(*Migrate)")
 }
 
+// debugLog returns the log of the package from now to the end of the test. It
+// can be read when no migration runs.
+func debugLog(t *testing.T) *strings.Builder {
+	t.Helper()
+	const repo, pkg = "github.com/effective-security/xdb", "migrate"
+	var logs strings.Builder
+	formatter := xlog.GetFormatter()
+	xlog.SetFormatter(xlog.NewStringFormatter(&logs))
+	xlog.SetPackageLogLevel(repo, pkg, xlog.DEBUG)
+	t.Cleanup(func() {
+		xlog.SetFormatter(formatter)
+		xlog.SetPackageLogLevel(repo, pkg, xlog.INFO)
+	})
+	return &logs
+}
+
 // TestMigrateFSAfterFailure fails when MigrateFS leaves something behind after
 // a failed migration. golang-migrate reads the next files while a migration
 // runs, and does not end the goroutines for them.
@@ -964,6 +981,7 @@ func TestMigrateFSAfterFailure(t *testing.T) {
 					delay: tc.delay,
 				}
 
+				logs := debugLog(t)
 				before := migrateGoroutines(t)
 				err := migrate.MigrateFS(srv.provider, "test", fsys, 0, 0, db)
 				assert.Zero(t, fsys.active.Load(), "a file is opened when MigrateFS returns")
@@ -976,6 +994,9 @@ func TestMigrateFSAfterFailure(t *testing.T) {
 					return migrateGoroutines(t) <= before
 				}, 5*time.Second, 10*time.Millisecond, "a goroutine is left behind")
 				assert.Equal(t, opened, fsys.openedFiles(), "a file is opened after MigrateFS")
+				assert.Contains(t, logs.String(), "Read and execute 1/u")
+				assert.NotContains(t, logs.String(), "Finished", "no migration is finished")
+				assert.NotContains(t, logs.String(), "Read and execute 2/u", "the next migration is not run")
 
 				// only the failed migration is recorded, and the next do not run
 				version, dirty := versionOf(t, db)
@@ -992,6 +1013,61 @@ func TestMigrateFSAfterFailure(t *testing.T) {
 			})
 		}
 	}
+}
+
+// uncheckedDir is a file system without ReadDir whose folders fail to close.
+type uncheckedDir struct {
+	files fs.FS
+	err   error
+}
+
+func (u uncheckedDir) Open(name string) (fs.File, error) {
+	f, err := u.files.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if dir, ok := f.(fs.ReadDirFile); ok {
+		return failingDir{
+			ReadDirFile: dir,
+			err:         u.err,
+		}, nil
+	}
+	return f, nil
+}
+
+type failingDir struct {
+	fs.ReadDirFile
+	err error
+}
+
+func (f failingDir) Close() error {
+	return errors.Join(f.ReadDirFile.Close(), f.err)
+}
+
+// notDirFS opens a file for every name.
+type notDirFS struct {
+	fs.FS
+}
+
+func (n notDirFS) Open(string) (fs.File, error) {
+	return n.FS.Open("1_test.up.sql")
+}
+
+// TestMigrateFSListError checks that the files are not used when the root of a
+// file system without ReadDir is refused. There is no DB: it is not reached.
+func TestMigrateFSListError(t *testing.T) {
+	files := fstest.MapFS{
+		"1_test.up.sql": {Data: []byte("CREATE TABLE t1 (id INT)")},
+	}
+	refused := errors.New("refused")
+	t.Run("close", func(t *testing.T) {
+		err := migrate.MigrateFS("mssql", "test", uncheckedDir{files: files, err: refused}, 0, 0, nil)
+		require.ErrorIs(t, err, refused)
+	})
+	t.Run("not a folder", func(t *testing.T) {
+		err := migrate.MigrateFS("mssql", "test", notDirFS{FS: files}, 0, 0, nil)
+		require.ErrorContains(t, err, "failed to list migrations")
+	})
 }
 
 // TestMigrateFSVersionError checks that a version that cannot be recorded is

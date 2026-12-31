@@ -61,6 +61,7 @@ func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersio
 		if err != nil {
 			return errors.WithStack(err)
 		}
+		m.Log = migrateLog{}
 		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, func(err error) error { return err })
 	})
 }
@@ -105,6 +106,7 @@ func MigrateFS(provider, dbName string, migrations fs.FS, forceVersion, migrateV
 		}
 		// the files are in memory: read no more than the next one ahead
 		m.PrefetchMigrations = 0
+		m.Log = fsLog{files: files}
 		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, d.result)
 	})
 }
@@ -129,8 +131,6 @@ func runMigrations(
 	forceVersion, migrateVersion int,
 	result func(error) error,
 ) error {
-	m.Log = migrateLog{}
-
 	version, _, err := m.Version()
 	if err != nil && err != migrate.ErrNilVersion {
 		return errors.WithStack(err)

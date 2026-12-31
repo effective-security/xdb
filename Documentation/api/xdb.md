@@ -409,7 +409,7 @@ func NullTime(val *time.Time) sql.NullTime
 NullTime from \*time.Time
 
 <a name="Open"></a>
-## func [Open](<https://github.com/effective-security/xdb/blob/main/db.go#L120>)
+## func [Open](<https://github.com/effective-security/xdb/blob/main/db.go#L121>)
 
 ```go
 func Open(dataSource, database string) (*sql.DB, string, string, error)
@@ -651,7 +651,7 @@ func (c Cursor) String() string
 String returns the opaque, URL\-safe form of the cursor, or an empty string for the zero cursor.
 
 <a name="DB"></a>
-## type [DB](<https://github.com/effective-security/xdb/blob/main/db.go#L74-L88>)
+## type [DB](<https://github.com/effective-security/xdb/blob/main/db.go#L75-L89>)
 
 DB provides interface for Db operations It's an interface accepted by Query, QueryRow and Exec methods. Both sql.DB, sql.Conn and sql.Tx can be passed as DB interface.
 
@@ -1159,7 +1159,7 @@ func (n IDArray) Value() (driver.Value, error)
 Value implements the driver Valuer interface for IDs
 
 <a name="IDGenerator"></a>
-## type [IDGenerator](<https://github.com/effective-security/xdb/blob/main/db.go#L22-L26>)
+## type [IDGenerator](<https://github.com/effective-security/xdb/blob/main/db.go#L23-L27>)
 
 IDGenerator defines an interface to generate unique ID across the cluster
 
@@ -1433,15 +1433,21 @@ func (n Metadata) Value() (driver.Value, error)
 Value implements the driver Valuer interface.
 
 <a name="MigrationConfig"></a>
-## type [MigrationConfig](<https://github.com/effective-security/xdb/blob/main/db.go#L179-L183>)
+## type [MigrationConfig](<https://github.com/effective-security/xdb/blob/main/db.go#L181-L191>)
 
-MigrationConfig defines migration configuration
+MigrationConfig defines the migrations that NewProvider runs: those of Source or of FS. To set both is an error, and to set none runs no migration.
 
 ```go
 type MigrationConfig struct {
-    Source         string
-    ForceVersion   int
+    // Source is the folder of the migrations.
+    Source string
+    // ForceVersion, when positive, forces this version first.
+    ForceVersion int
+    // MigrateVersion, when positive, is the version to migrate to; otherwise
+    // all migrations are applied.
     MigrateVersion int
+    // FS has the migrations in its root, see migrate.MigrateFS.
+    FS  fs.FS
 }
 ```
 
@@ -1507,7 +1513,7 @@ type PageableByOffset interface {
 ```
 
 <a name="Provider"></a>
-## type [Provider](<https://github.com/effective-security/xdb/blob/main/db.go#L99-L117>)
+## type [Provider](<https://github.com/effective-security/xdb/blob/main/db.go#L100-L118>)
 
 Provider provides complete DB access
 
@@ -1534,13 +1540,13 @@ type Provider interface {
 ```
 
 <a name="NewProvider"></a>
-### func [NewProvider](<https://github.com/effective-security/xdb/blob/main/db.go#L189>)
+### func [NewProvider](<https://github.com/effective-security/xdb/blob/main/db.go#L212>)
 
 ```go
 func NewProvider(dataSource, dbName string, idGen flake.IDGenerator, migrateCfg *MigrationConfig) (Provider, error)
 ```
 
-NewProvider creates a Provider instance. It runs the migrations of migrateCfg first, when migrateCfg.Source is set. A nil idGen uses flake.DefaultIDGenerator; any type with NextID\(\) uint64, such as a github.com/effective\-security/x/flake generator, also works.
+NewProvider creates a Provider instance. It runs the migrations of migrateCfg first, when its Source or FS is set. A nil idGen uses flake.DefaultIDGenerator; any type with NextID\(\) uint64, such as a github.com/effective\-security/x/flake generator, also works.
 
 <a name="QueryParams"></a>
 ## type [QueryParams](<https://github.com/effective-security/xdb/blob/main/params.go#L48-L62>)
@@ -1761,7 +1767,7 @@ type ResultWithCursor[T any, TPointer RowPointer[T]] interface {
 ```
 
 <a name="Row"></a>
-## type [Row](<https://github.com/effective-security/xdb/blob/main/db.go#L29-L41>)
+## type [Row](<https://github.com/effective-security/xdb/blob/main/db.go#L30-L42>)
 
 Row defines an interface for DB row
 
@@ -1794,7 +1800,7 @@ type RowPointer[T any] interface {
 ```
 
 <a name="RowScanner"></a>
-## type [RowScanner](<https://github.com/effective-security/xdb/blob/main/db.go#L67-L69>)
+## type [RowScanner](<https://github.com/effective-security/xdb/blob/main/db.go#L68-L70>)
 
 RowScanner defines an interface to scan a single row
 
@@ -1805,7 +1811,7 @@ type RowScanner interface {
 ```
 
 <a name="Rows"></a>
-## type [Rows](<https://github.com/effective-security/xdb/blob/main/db.go#L44-L64>)
+## type [Rows](<https://github.com/effective-security/xdb/blob/main/db.go#L45-L65>)
 
 Rows defines an interface for DB rows
 
@@ -2001,7 +2007,7 @@ type SetCursor[T any, TPointer RowPointer[T]] func(lastRow TPointer) string
 ```
 
 <a name="Source"></a>
-## type [Source](<https://github.com/effective-security/xdb/blob/main/db.go#L217-L225>)
+## type [Source](<https://github.com/effective-security/xdb/blob/main/db.go#L238-L246>)
 
 Source describes connection info
 
@@ -2018,7 +2024,7 @@ type Source struct {
 ```
 
 <a name="ParseConnectionString"></a>
-### func [ParseConnectionString](<https://github.com/effective-security/xdb/blob/main/db.go#L229>)
+### func [ParseConnectionString](<https://github.com/effective-security/xdb/blob/main/db.go#L250>)
 
 ```go
 func ParseConnectionString(dataSource string) (*Source, error)
@@ -2207,7 +2213,7 @@ func (ns Time) Value() (driver.Value, error)
 Value implements the driver Valuer interface.
 
 <a name="Tx"></a>
-## type [Tx](<https://github.com/effective-security/xdb/blob/main/db.go#L91-L96>)
+## type [Tx](<https://github.com/effective-security/xdb/blob/main/db.go#L92-L97>)
 
 Tx provides interface for Tx operations
 

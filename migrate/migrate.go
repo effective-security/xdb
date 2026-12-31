@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	stderrors "errors"
 	"fmt"
+	"io/fs"
 	"os"
 
 	"github.com/cockroachdb/errors"
 	"github.com/effective-security/xlog"
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 
 	// register Postgres driver
 	_ "github.com/lib/pq"
@@ -51,10 +53,64 @@ func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersio
 		return errors.WithMessagef(err, "directory %q inaccessible", migrationsDir)
 	}
 
-	run := func(driver database.Driver) error {
-		return runMigrations(driver, provider, dbName, migrationsDir, forceVersion, migrateVersion)
+	return migrateDB(provider, db, func(driver database.Driver) error {
+		m, err := migrate.NewWithDatabaseInstance(
+			fmt.Sprintf("file://%s", migrationsDir),
+			provider,
+			driver)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, func(err error) error { return err })
+	})
+}
+
+// MigrateFS is Migrate with the files in the root of migrations: an embed.FS
+// (fs.Sub gives a folder of it), or a file system that checks what it opens. A
+// nil migrations runs no migration.
+//
+// The files are listed once, before db is used. A file is opened while the
+// migration before it runs, and read whole before its own: an error of its
+// Open, Read or Close is in the chain of the returned error, and its version is
+// not recorded. When a migration fails, its error is returned without that of
+// the next file, which does not run. The file of the current version is opened
+// too. MigrateFS does not use migrations after it returns, and does not close
+// it.
+func MigrateFS(provider, dbName string, migrations fs.FS, forceVersion, migrateVersion int, db *sql.DB) error {
+	logger.KV(xlog.INFO,
+		"provider", provider,
+		"db", dbName,
+		"status", "load",
+		"fs", migrations != nil,
+		"force_version", forceVersion,
+		"migrate_version", migrateVersion,
+	)
+	if migrations == nil {
+		return nil
 	}
 
+	files := &wholeFS{fsys: migrations}
+	source, err := iofs.New(files, ".")
+	if err != nil {
+		return errors.WithMessage(err, "failed to list migrations")
+	}
+	return migrateDB(provider, db, func(driver database.Driver) error {
+		d := &fsDriver{
+			Driver: driver,
+			files:  files,
+		}
+		m, err := migrate.NewWithInstance("iofs", source, provider, d)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+		// the files are in memory: read no more than the next one ahead
+		m.PrefetchMigrations = 0
+		return runMigrations(m, provider, dbName, forceVersion, migrateVersion, d.result)
+	})
+}
+
+// migrateDB calls run with a driver over one connection of db.
+func migrateDB(provider string, db *sql.DB, run func(database.Driver) error) error {
 	switch provider {
 	case "postgres", "pgsql":
 		return withPostgres(context.Background(), db, run)
@@ -65,14 +121,14 @@ func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersio
 	}
 }
 
-func runMigrations(driver database.Driver, provider, dbName, migrationsDir string, forceVersion, migrateVersion int) error {
-	m, err := migrate.NewWithDatabaseInstance(
-		fmt.Sprintf("file://%s", migrationsDir),
-		provider,
-		driver)
-	if err != nil {
-		return errors.WithStack(err)
-	}
+// runMigrations runs the migrations of m. result returns the error for the
+// caller from what a call of m that changes the database returned.
+func runMigrations(
+	m *migrate.Migrate,
+	provider, dbName string,
+	forceVersion, migrateVersion int,
+	result func(error) error,
+) error {
 	m.Log = migrateLog{}
 
 	version, _, err := m.Version()
@@ -87,7 +143,7 @@ func runMigrations(driver database.Driver, provider, dbName, migrationsDir strin
 
 	if forceVersion > 0 {
 		logger.KV(xlog.NOTICE, "db", dbName, "forceVersion", forceVersion)
-		err = m.Force(forceVersion)
+		err = result(m.Force(forceVersion))
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -100,13 +156,14 @@ func runMigrations(driver database.Driver, provider, dbName, migrationsDir strin
 		err = m.Up()
 	}
 
-	if err != nil {
-		// By identity: the text of a failed migration can have the same words,
-		// and errors.Is of cockroachdb also matches by text.
-		if stderrors.Is(err, migrate.ErrNoChange) {
-			logger.KV(xlog.INFO, "db", dbName, "status", "no_change", "version", version)
-			return nil
-		}
+	// By identity: the text of a failed migration can have the same words, and
+	// errors.Is of cockroachdb also matches by text. Before result, whose error
+	// can be one of a file system that wraps ErrNoChange.
+	if stderrors.Is(err, migrate.ErrNoChange) {
+		logger.KV(xlog.INFO, "db", dbName, "status", "no_change", "version", version)
+		return nil
+	}
+	if err = result(err); err != nil {
 		return errors.WithStack(err)
 	}
 

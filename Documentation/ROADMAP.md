@@ -2,7 +2,7 @@
 
 Active planned work. Order is suggested, not a delivery commitment. Current runtime navigation
 is in [codemap.md](codemap.md); defects are in
-the local, gitignored `FINDINGS.md`, whose IDs are not cited here.
+[FINDINGS.md](FINDINGS.md), whose IDs are not cited here.
 
 ## Implemented baseline
 

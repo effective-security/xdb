@@ -1,50 +1,18 @@
 # FINDINGS
 
-Known defects that are not fixed yet. Local file, not committed.
+Known defects that are not fixed yet. The change that fixes one removes it from
+this list. The next free ID is F-007.
 
 | ID | Location | Summary | Severity | Status |
 | --- | --- | --- | --- | --- |
-| F-001 | `schema/postgres.go`, `postgresQueryForeignKeys` | A key to a partitioned table can reference a partition | LOW | Open |
-| F-002 | `migrate/migrate.go`, `Migrate` | A migration of a folder that cannot be read is recorded as applied | MEDIUM | Open |
-| F-003 | `migrate/migrate.go`, `Migrate` | A failed migration of a folder leaves goroutines behind | LOW | Open |
-| F-004 | `migrate/migrate.go`, `runMigrations` | A file error matching ErrNoChange can make MigrateFS report success | MEDIUM | Open |
-| F-005 | `migrate/fs.go`, `wholeFS.Open` | A read failure hides a simultaneous close failure | LOW | Open |
+| F-006 | `pkg/flake/flake_internal_test.go`, `TestFlakeFor10Sec` | The test can fail under the race detector | LOW | Open |
 
 ## Details
 
-### F-001: A key to a partitioned table can reference a partition
+### F-006: TestFlakeFor10Sec can fail under the race detector
 
-PostgreSQL adds one `pg_constraint` row per partition of the referenced
-table (`conparentid` is the declared key). They have later OIDs, so the last
-partition becomes `Column.Ref` instead of the parent table. The former
-`information_schema` query returned these rows too. Fix: skip a row whose
-parent constraint has the same `conrelid`; keep the inherited keys of the
-partitions of the referencing table.
-
-### F-002: A migration of a folder that cannot be read is recorded as applied
-
-golang-migrate only logs an error of Read and runs what it has read before it,
-and takes a file that is removed after the folder is listed for a version
-without the file. `Migrate` then returns nil with the version recorded, not
-dirty. Seen with `1_test.up.sql` as a symbolic link to a folder on PostgreSQL.
-`MigrateFS` does not have it (`wholeFS`). Fix: read the folder of `Migrate`
-through `wholeFS` too; mind the paths, which are parsed as a `file://` URL now.
-
-### F-003: A failed migration of a folder leaves goroutines behind
-
-golang-migrate reads up to ten files ahead, one goroutine each, and stops to
-receive them when a migration fails: they block forever, with their open file.
-A process that tries again adds more each time. `MigrateFS` does not have it
-(`fsDriver`). Fix: the same as for F-002, read the folder through `MigrateFS`.
-
-### F-004: A file error matching ErrNoChange can make MigrateFS report success
-
-On PostgreSQL, a first migration whose Close returned a verification error
-joined with golang-migrate's ErrNoChange left the version table empty but
-MigrateFS returned nil. Recognize the no-change result before exposing the
-file error's cause.
-
-### F-005: A read failure hides a simultaneous close failure
-
-When Read and Close both fail, only the read error is in the returned chain.
-Join the two errors before wrapping them with the migration name.
+The test needs one goroutine to use all 64 sequence numbers of a time unit.
+With `-race` its loop, which also decomposes and checks each ID, reached 57 to
+59 in four runs of four; without it the test passes. The generator is not at
+fault. Fix: take the IDs of a time unit without checks in between, or keep the
+assertion of the maximum to runs without the race detector.

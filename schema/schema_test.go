@@ -335,6 +335,79 @@ func TestCompositeForeignKeysPostgres(t *testing.T) {
 	assert.Equal(t, `db:"org_id,int8,fk:fktest.project.org_id" json:",omitempty"`, tags["fktest.apikey.org_id"])
 }
 
+// TestPartitionedForeignKeysPostgres fails when a key refers to a partition of
+// the referenced table: PostgreSQL has a constraint for each of them too.
+func TestPartitionedForeignKeysPostgres(t *testing.T) {
+	provider, err := xdb.NewProvider(XDB_PG_DATASOURCE, "testdb", flake.DefaultIDGenerator, nil)
+	require.NoError(t, err)
+	defer func() {
+		assert.NoError(t, provider.Close())
+	}()
+
+	ctx := context.Background()
+	drop := []string{`DROP SCHEMA IF EXISTS fkpart CASCADE`}
+	execAll(t, provider, drop)
+	defer execAll(t, provider, drop)
+	execAll(t, provider, []string{
+		`CREATE SCHEMA fkpart`,
+		`CREATE TABLE fkpart.event (id bigint PRIMARY KEY) PARTITION BY RANGE (id)`,
+		`CREATE TABLE fkpart.event_1 PARTITION OF fkpart.event FOR VALUES FROM (0) TO (10)`,
+		// a partition with partitions
+		`CREATE TABLE fkpart.event_2 PARTITION OF fkpart.event FOR VALUES FROM (10) TO (20)
+			PARTITION BY RANGE (id)`,
+		`CREATE TABLE fkpart.event_2a PARTITION OF fkpart.event_2 FOR VALUES FROM (10) TO (15)`,
+		`CREATE TABLE fkpart.note (
+			id bigint PRIMARY KEY,
+			event_id bigint CONSTRAINT fk_event REFERENCES fkpart.event
+		)`,
+		// both sides are partitioned: a partition has the key of its table
+		`CREATE TABLE fkpart.log (
+			event_id bigint CONSTRAINT fk_log REFERENCES fkpart.event
+		) PARTITION BY RANGE (event_id)`,
+		`CREATE TABLE fkpart.log_1 PARTITION OF fkpart.log FOR VALUES FROM (0) TO (10)`,
+		// a key that is declared to a partition
+		`CREATE TABLE fkpart.pin (event_id bigint CONSTRAINT fk_pin REFERENCES fkpart.event_1)`,
+		// a partition that is added after the keys
+		`CREATE TABLE fkpart.event_3 PARTITION OF fkpart.event FOR VALUES FROM (20) TO (30)`,
+		// a table with the key before it becomes a partition
+		`CREATE TABLE fkpart.log_2 (
+			event_id bigint CONSTRAINT fk_log_2 REFERENCES fkpart.event
+		)`,
+		`ALTER TABLE fkpart.log ATTACH PARTITION fkpart.log_2 FOR VALUES FROM (10) TO (20)`,
+		// a key of two columns to its own table
+		`CREATE TABLE fkpart.node (
+			id bigint,
+			org_id bigint,
+			up_id bigint,
+			PRIMARY KEY (org_id, id),
+			CONSTRAINT fk_up FOREIGN KEY (org_id, up_id) REFERENCES fkpart.node (org_id, id)
+		) PARTITION BY LIST (org_id)`,
+		`CREATE TABLE fkpart.node_1 PARTITION OF fkpart.node FOR VALUES IN (1)`,
+	})
+
+	schemas := []string{"fkpart"}
+	p := NewProvider(provider.DB(), provider.Name())
+	keys, err := p.ListForeignKeys(ctx, schemas, nil)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		"fk_event: fkpart.note.event_id -> fkpart.event.id",
+		"fk_log: fkpart.log.event_id -> fkpart.event.id",
+		"fk_log: fkpart.log_1.event_id -> fkpart.event.id",
+		"fk_log_2: fkpart.log_2.event_id -> fkpart.event.id",
+		"fk_pin: fkpart.pin.event_id -> fkpart.event_1.id",
+		"fk_up: fkpart.node.org_id -> fkpart.node.org_id",
+		"fk_up: fkpart.node.up_id -> fkpart.node.id",
+		"fk_up: fkpart.node_1.org_id -> fkpart.node.org_id",
+		"fk_up: fkpart.node_1.up_id -> fkpart.node.id",
+	}, fkRefs(keys))
+
+	tables, err := p.ListTables(ctx, schemas, []string{"note"}, true)
+	require.NoError(t, err)
+	assert.Len(t, tables, 2)
+	assert.Equal(t, `db:"event_id,int8,null,fk:fkpart.event.id" json:",omitempty"`,
+		columnTags(tables)["fkpart.note.event_id"])
+}
+
 func TestCompositeForeignKeysSQLServer(t *testing.T) {
 	provider, err := xdb.NewProvider(XDB_SQL_DATASOURCE, "testdb", flake.DefaultIDGenerator, nil)
 	require.NoError(t, err)

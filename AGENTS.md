@@ -32,8 +32,8 @@ Package boundaries and direct internal imports are listed in
    `rg` for literals, docs and configuration, scoped to the owning package
    first. Add a missing ownership or invariant to the codemap in the same
    change.
-5. Read `Documentation/FINDINGS.md`, when you have it, before changing
-   surprising behavior: it is the local, gitignored list of known defects.
+5. Read [`Documentation/FINDINGS.md`](Documentation/FINDINGS.md) before
+   changing surprising behavior: it is the public list of known defects.
    [`Documentation/ROADMAP.md`](Documentation/ROADMAP.md) owns planned work;
    [`Documentation/RELEASE_NOTES.md`](Documentation/RELEASE_NOTES.md) lists
    what clients change per release.
@@ -179,9 +179,10 @@ workflow that tags `<.VERSION>.<commit count>`.
   point, or change an invariant: NULL mapping, process-global state and
   caches, panics, placeholder or clause order, generated names, supported
   drivers.
-- When you find a defect you are not fixing, add it to your local
-  `Documentation/FINDINGS.md` with the next free ID; committed files do not
-  cite finding IDs.
+- When you find a defect you are not fixing, add it to
+  [`Documentation/FINDINGS.md`](Documentation/FINDINGS.md) with the next free
+  ID, and remove it in the change that fixes it. Other files do not cite
+  finding IDs.
 
 ## REPOSITORY MAP
 
@@ -200,7 +201,8 @@ Start here instead of grepping the tree.
 - **[`Documentation/ROADMAP.md`](Documentation/ROADMAP.md)** — planned work.
 - **[`Documentation/RELEASE_NOTES.md`](Documentation/RELEASE_NOTES.md)** —
   changes per release and the actions clients take.
-- **`Documentation/FINDINGS.md`** — local, gitignored list of known defects.
+- **[`Documentation/FINDINGS.md`](Documentation/FINDINGS.md)** — known defects
+  that are not fixed yet.
 - **[`Documentation/MCP.md`](Documentation/MCP.md)** — codebase-memory-mcp
   usage.
 - **[`README.md`](README.md)** — install and quick start.

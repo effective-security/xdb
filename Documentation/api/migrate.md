@@ -13,7 +13,7 @@ import "github.com/effective-security/xdb/migrate"
 
 
 <a name="Migrate"></a>
-## func [Migrate](<https://github.com/effective-security/xdb/blob/main/migrate/migrate.go#L39>)
+## func [Migrate](<https://github.com/effective-security/xdb/blob/main/migrate/migrate.go#L40>)
 
 ```go
 func Migrate(provider, dbName, migrationsDir string, forceVersion, migrateVersion int, db *sql.DB) error
@@ -25,8 +25,10 @@ A positive forceVersion forces that version first. A positive migrateVersion mig
 
 Migrate first waits, without a timeout, for a migration that is running elsewhere, to check the version table. When another migration takes the lock between that check and the migrations, and holds it longer than DefaultLockTimeout of golang\-migrate, the error is its ErrLockTimeout.
 
+The files are read as those of MigrateFS: one that cannot be read is an error, and its version is not recorded.
+
 <a name="MigrateFS"></a>
-## func [MigrateFS](<https://github.com/effective-security/xdb/blob/main/migrate/migrate.go#L80>)
+## func [MigrateFS](<https://github.com/effective-security/xdb/blob/main/migrate/migrate.go#L76>)
 
 ```go
 func MigrateFS(provider, dbName string, migrations fs.FS, forceVersion, migrateVersion int, db *sql.DB) error

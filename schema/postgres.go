@@ -105,6 +105,10 @@ func (p postgres) QueryIndexes(ctx context.Context, schema, table string) (*sql.
 // referential_constraints does not name the target of a key that references a
 // unique index. The keys are in the order they were created: when a column is
 // in several keys, the last one becomes Column.Ref.
+//
+// For a key to a partitioned table, PostgreSQL adds a constraint of the same
+// table to each partition, whose parent is the declared key: they are skipped.
+// The key that a partition inherits also has a parent, of another table.
 const postgresQueryForeignKeys = `
 SELECT
 	c.conname AS constraint_name,
@@ -131,7 +135,10 @@ JOIN pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_attribute fa
 	ON fa.attrelid = c.confrelid
 	AND fa.attnum = k.fattnum
+LEFT JOIN pg_catalog.pg_constraint pc
+	ON pc.oid = c.conparentid
 WHERE c.contype = 'f'
+	AND pc.conrelid IS DISTINCT FROM c.conrelid
 ORDER BY c.oid, k.position;
 `
 

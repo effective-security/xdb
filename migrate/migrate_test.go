@@ -11,11 +11,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -115,8 +117,7 @@ func writeMigrations(t *testing.T, statements ...string) string {
 		name := filepath.Join(dir, fmt.Sprintf("%d_test.up.sql", i+1))
 		require.NoError(t, os.WriteFile(name, []byte(s), 0o600))
 	}
-	// Migrate makes a file:// URL of it
-	return filepath.ToSlash(dir)
+	return dir
 }
 
 func TestMigrateReleasesConnection(t *testing.T) {
@@ -214,6 +215,133 @@ func TestMigrateNoChangeText(t *testing.T) {
 			require.ErrorContains(t, err, "missing")
 		})
 	}
+}
+
+// TestMigrateUnreadableFile fails when a migration of a folder that cannot be
+// read is recorded as applied. golang-migrate takes a file that is gone for a
+// version without the file, and only logs an error of Read.
+func TestMigrateUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links need a privilege on Windows")
+	}
+	tests := []struct {
+		name string
+		// target is what the file is a symbolic link to
+		target  string
+		wantErr error
+	}{
+		{
+			name:    "folder",
+			target:  ".",
+			wantErr: syscall.EISDIR,
+		},
+		{
+			name:    "missing",
+			target:  "missing",
+			wantErr: fs.ErrNotExist,
+		},
+	}
+	for _, srv := range servers {
+		for _, tc := range tests {
+			t.Run(srv.provider+"/"+tc.name, func(t *testing.T) {
+				db := openDB(t, srv.dataSource, srv.drop)
+				dir := writeMigrations(t, "CREATE TABLE t1 (id INT)")
+				require.NoError(t, os.Symlink(tc.target, filepath.Join(dir, "2_test.up.sql")))
+
+				err := migrate.Migrate(srv.provider, "test", dir, 0, 0, db)
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.ErrorContains(t, err, "2_test.up.sql")
+				assert.Zero(t, db.Stats().InUse, "Migrate holds a connection")
+
+				version, dirty := versionOf(t, db)
+				assert.Equal(t, 1, version)
+				assert.False(t, dirty)
+			})
+		}
+	}
+}
+
+// TestMigrateLeavesNoGoroutine fails when a failed migration of a folder leaves
+// the goroutines of golang-migrate that read the next files.
+func TestMigrateLeavesNoGoroutine(t *testing.T) {
+	for _, srv := range servers {
+		t.Run(srv.provider, func(t *testing.T) {
+			db := openDB(t, srv.dataSource, srv.drop)
+			dir := writeMigrations(t, "INSERT INTO missing VALUES (1)", "SELECT 2", "SELECT 3", "SELECT 4")
+
+			before := migrateGoroutines(t)
+			err := migrate.Migrate(srv.provider, "test", dir, 0, 0, db)
+			require.ErrorContains(t, err, "missing")
+			assert.Zero(t, db.Stats().InUse, "Migrate holds a connection")
+			assert.Eventually(t, func() bool {
+				return migrateGoroutines(t) <= before
+			}, 5*time.Second, 10*time.Millisecond, "a goroutine is left behind")
+
+			version, dirty := versionOf(t, db)
+			assert.Equal(t, 1, version)
+			assert.True(t, dirty)
+		})
+	}
+}
+
+// TestMigrateFolderName fails when the name of the folder is parsed as a URL.
+func TestMigrateFolderName(t *testing.T) {
+	srv := servers[0]
+	for _, name := range []string{"a b", "a%20b", "a#b", "a?b"} {
+		t.Run(name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && strings.Contains(name, "?") {
+				t.Skip("not a file name on Windows")
+			}
+			db := openDB(t, srv.dataSource, srv.drop)
+			dir := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.Rename(writeMigrations(t, "CREATE TABLE t1 (id INT)"), dir))
+
+			require.NoError(t, migrate.Migrate(srv.provider, "test", dir, 0, 0, db))
+			version, _ := versionOf(t, db)
+			assert.Equal(t, 1, version)
+		})
+	}
+}
+
+// TestMigrateNotFolder checks the error of a folder that cannot be listed.
+// There is no DB: it is not reached.
+func TestMigrateNotFolder(t *testing.T) {
+	file := filepath.Join(writeMigrations(t, "SELECT 1"), "1_test.up.sql")
+	err := migrate.Migrate("postgres", "test", file, 0, 0, nil)
+	require.ErrorContains(t, err, "failed to list migrations")
+}
+
+// TestMigrateRelativeFolder fails when a relative folder is looked up again for
+// each file: the working folder can change while a migration runs.
+func TestMigrateRelativeFolder(t *testing.T) {
+	srv := servers[0]
+	db, _, _, err := xdb.Open(srv.dataSource, createDB(t, srv.dataSource, srv.drop))
+	require.NoError(t, err)
+	defer db.Close()
+
+	// the first migration waits for the lock, and the third file is opened
+	// after it
+	lock, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer lock.Close()
+	_, err = lock.ExecContext(t.Context(), "SELECT pg_advisory_lock(1)")
+	require.NoError(t, err)
+
+	t.Chdir(writeMigrations(t, "SELECT pg_advisory_xact_lock(1)", "SELECT 2", "CREATE TABLE t3 (id INT)"))
+	res := make(chan error, 1)
+	go func() { res <- migrate.Migrate(srv.provider, "test", ".", 0, 0, db) }()
+	assert.Eventually(t, func() bool {
+		var version int
+		err := db.QueryRow("SELECT version FROM schema_migrations").Scan(&version)
+		return err == nil && version == 1
+	}, 10*time.Second, 10*time.Millisecond)
+	t.Chdir(t.TempDir())
+	_, err = lock.ExecContext(t.Context(), "SELECT pg_advisory_unlock(1)")
+	assert.NoError(t, err)
+
+	require.NoError(t, <-res)
+	version, _ := versionOf(t, db)
+	assert.Equal(t, 3, version)
 }
 
 // closeCounter opens connections that count their Close calls.
@@ -808,6 +936,20 @@ func TestMigrateFSError(t *testing.T) {
 			wantVersion: 1,
 		},
 		{
+			name:        "read with a failed close",
+			fsys:        failingFS{file: "2_test.up.sql", readErr: refused, closeErr: unverified},
+			wantErr:     refused,
+			wantVersion: 1,
+		},
+		{
+			name: "close the first file with the error of an up-to-date database",
+			fsys: failingFS{
+				file:     "1_test.up.sql",
+				closeErr: errors.Join(unverified, gomigrate.ErrNoChange),
+			},
+			wantErr: unverified,
+		},
+		{
 			name:        "open with the error of an up-to-date database",
 			fsys:        failingFS{file: "2_test.up.sql", openErr: gomigrate.ErrNoChange},
 			wantErr:     gomigrate.ErrNoChange,
@@ -822,7 +964,7 @@ func TestMigrateFSError(t *testing.T) {
 
 				err := migrate.MigrateFS(srv.provider, "test", tc.fsys, 0, 0, db)
 				require.ErrorIs(t, err, tc.wantErr)
-				assert.ErrorContains(t, err, "2_test.up.sql")
+				assert.ErrorContains(t, err, tc.fsys.file)
 				assert.Zero(t, db.Stats().InUse, "MigrateFS holds a connection")
 
 				version, dirty := versionOf(t, db)
